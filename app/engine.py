@@ -6,6 +6,9 @@ from sqlalchemy import create_engine, text
 from jsonschema import Draft202012Validator
 from .metrics import Case, Trace, score, gate, DEFAULT_POLICY
 
+LEASE_SECONDS = 90
+MAX_WORKER_ATTEMPTS = 3
+
 
 def now():
     return datetime.now(timezone.utc).isoformat()
@@ -15,6 +18,15 @@ class Engine:
     def __init__(self, url=None):
         self.db = create_engine(
             database_url(url or os.getenv("DATABASE_URL", "sqlite:///./evaltrace.db"))
+        )
+        self.lease_clock = (
+            "EXTRACT(EPOCH FROM clock_timestamp())"
+            if self.db.dialect.name == "postgresql"
+            else "((julianday('now') - 2440587.5) * 86400.0)"
+        )
+        self.claimable = (
+            "(state IN ('queued','interrupted') OR "
+            f"(state='running' AND lease_until<={self.lease_clock}))"
         )
 
     def migrate(self):
@@ -170,17 +182,45 @@ class Engine:
         }
 
     def claim(self, identity=None):
-        owner = str(uuid4())
-        stamp = time.time()
+        # A dead worker cannot mark its last attempt failed. Reap expired final
+        # attempts on the next worker step and keep the partial case rows.
         with self.db.begin() as c:
-            query = "SELECT * FROM run_jobs WHERE (state IN ('queued','interrupted') OR (state='running' AND lease_until<:stamp))"
+            query = (
+                "UPDATE run_jobs SET state='failed',owner=NULL,lease_until=0,updated_at=:updated "
+                f"WHERE attempts>=:maximum AND {self.claimable}"
+            )
+            if identity:
+                query += " AND run_id=:id"
+            exhausted = (
+                c.execute(
+                    text(query + " RETURNING run_id"),
+                    {
+                        "maximum": MAX_WORKER_ATTEMPTS,
+                        "updated": now(),
+                        "id": identity,
+                    },
+                )
+                .scalars()
+                .all()
+            )
+            for run_id in exhausted:
+                self.fail_exhausted_run(c, run_id)
+
+        owner = str(uuid4())
+        with self.db.begin() as c:
+            query = (
+                f"SELECT * FROM run_jobs WHERE attempts<:maximum AND {self.claimable}"
+            )
             if identity:
                 query += " AND run_id=:id"
             query += " ORDER BY updated_at LIMIT 1"
             if self.db.dialect.name == "postgresql":
                 query += " FOR UPDATE SKIP LOCKED"
             row = (
-                c.execute(text(query), {"stamp": stamp, "id": identity})
+                c.execute(
+                    text(query),
+                    {"id": identity, "maximum": MAX_WORKER_ATTEMPTS},
+                )
                 .mappings()
                 .first()
             )
@@ -188,14 +228,15 @@ class Engine:
                 return None
             result = c.execute(
                 text(
-                    "UPDATE run_jobs SET state='running',owner=:owner,lease_until=:lease,attempts=attempts+1,updated_at=:updated WHERE run_id=:id AND (state IN ('queued','interrupted') OR lease_until<:stamp)"
+                    f"UPDATE run_jobs SET state='running',owner=:owner,lease_until={self.lease_clock}+:duration,"
+                    f"attempts=attempts+1,updated_at=:updated WHERE run_id=:id AND attempts<:maximum AND {self.claimable}"
                 ),
                 {
                     "owner": owner,
-                    "lease": stamp + 90,
+                    "duration": LEASE_SECONDS,
                     "updated": now(),
                     "id": row["run_id"],
-                    "stamp": stamp,
+                    "maximum": MAX_WORKER_ATTEMPTS,
                 },
             )
             if result.rowcount != 1:
@@ -206,12 +247,27 @@ class Engine:
             )
         return row["run_id"], owner, json.loads(row["policy"])
 
+    def fail_exhausted_run(self, c, identity):
+        c.execute(
+            text("UPDATE runs SET status='failed',result=:result WHERE id=:id"),
+            {
+                "id": identity,
+                "result": json.dumps({"failure": "worker_attempts_exhausted"}),
+            },
+        )
+
     def checkpoint(self, c, identity, owner, row, ordinal):
         changed = c.execute(
             text(
-                "UPDATE run_jobs SET lease_until=:lease,updated_at=:stamp WHERE run_id=:id AND owner=:owner AND state='running'"
+                f"UPDATE run_jobs SET lease_until={self.lease_clock}+:duration,updated_at=:updated "
+                f"WHERE run_id=:id AND owner=:owner AND state='running' AND lease_until>{self.lease_clock}"
             ),
-            {"lease": time.time() + 90, "stamp": now(), "id": identity, "owner": owner},
+            {
+                "duration": LEASE_SECONDS,
+                "updated": now(),
+                "id": identity,
+                "owner": owner,
+            },
         )
         if changed.rowcount != 1:
             raise RuntimeError("Worker lease lost")
@@ -366,9 +422,10 @@ class Engine:
             with self.db.begin() as c:
                 changed = c.execute(
                     text(
-                        "UPDATE run_jobs SET state='completed',lease_until=0,updated_at=:stamp WHERE run_id=:id AND owner=:owner"
+                        "UPDATE run_jobs SET state='completed',owner=NULL,lease_until=0,updated_at=:updated "
+                        f"WHERE run_id=:id AND owner=:owner AND state='running' AND lease_until>{self.lease_clock}"
                     ),
-                    {"stamp": now(), "id": identity, "owner": owner},
+                    {"updated": now(), "id": identity, "owner": owner},
                 )
                 if changed.rowcount != 1:
                     raise RuntimeError("Worker lease lost")
@@ -383,11 +440,20 @@ class Engine:
             with self.db.begin() as c:
                 changed = c.execute(
                     text(
-                        "UPDATE run_jobs SET state='interrupted',lease_until=0,updated_at=:stamp WHERE run_id=:id AND owner=:owner AND state='running'"
+                        "UPDATE run_jobs SET state=CASE WHEN attempts>=:maximum THEN 'failed' ELSE 'interrupted' END,"
+                        "owner=NULL,lease_until=0,updated_at=:updated "
+                        "WHERE run_id=:id AND owner=:owner AND state='running' RETURNING state"
                     ),
-                    {"stamp": now(), "id": identity, "owner": owner},
-                )
-                if changed.rowcount:
+                    {
+                        "updated": now(),
+                        "id": identity,
+                        "owner": owner,
+                        "maximum": MAX_WORKER_ATTEMPTS,
+                    },
+                ).scalar_one_or_none()
+                if changed == "failed":
+                    self.fail_exhausted_run(c, identity)
+                elif changed == "interrupted":
                     c.execute(
                         text("UPDATE runs SET status='interrupted' WHERE id=:id"),
                         {"id": identity},

@@ -2,7 +2,7 @@ import json, time
 from pathlib import Path
 import pytest
 from sqlalchemy import text
-from app.engine import Engine
+from app.engine import Engine, MAX_WORKER_ATTEMPTS
 from app.metrics import Trace, grounding
 
 
@@ -59,11 +59,47 @@ def test_lease_reclaim_fences_old_worker(engine):
             text("UPDATE run_jobs SET lease_until=0 WHERE run_id=:id"),
             {"id": queued["id"]},
         )
+    # Expiry fences the worker immediately, even before another worker claims.
+    with engine.db.begin() as c:
+        with pytest.raises(RuntimeError, match="lease lost"):
+            engine.checkpoint(c, queued["id"], old[1], {}, 0)
     new = engine.claim(queued["id"])
     assert new and new[1] != old[1]
     with engine.db.begin() as c:
         with pytest.raises(RuntimeError, match="lease lost"):
             engine.checkpoint(c, queued["id"], old[1], {}, 0)
+
+
+@pytest.mark.parametrize("abandoned", [False, True])
+def test_worker_attempt_budget_preserves_partial_results(
+    engine, monkeypatch, abandoned
+):
+    raw = json.loads(Path("data/suite.json").read_text())
+    dataset = engine.register("attempts", raw)
+    run_id = engine.enqueue(dataset["id"], "fixture-baseline")["id"]
+
+    def interrupt(case, target):
+        if case.id != raw[0]["id"]:
+            raise KeyboardInterrupt()
+        return case.fixture, None
+
+    monkeypatch.setattr("app.adapters.invoke", interrupt)
+    for _ in range(MAX_WORKER_ATTEMPTS - int(abandoned)):
+        with pytest.raises(KeyboardInterrupt):
+            engine.work_one(run_id)
+    if abandoned:
+        assert engine.claim(run_id)
+        with engine.db.begin() as c:
+            c.execute(
+                text("UPDATE run_jobs SET lease_until=0 WHERE run_id=:id"),
+                {"id": run_id},
+            )
+    assert engine.work_one(run_id) is None
+    run = engine.run(run_id)
+    assert run["status"] == "failed"
+    assert run["failure"] == "worker_attempts_exhausted"
+    assert run["completed_cases"] == 1
+    assert "gate" not in run
 
 
 def test_claim_support_rejects_negation_and_numbers():
