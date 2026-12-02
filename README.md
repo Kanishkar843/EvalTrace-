@@ -37,6 +37,7 @@ Captured from the redesigned application deployed on 25 November 2026. The galle
 
 - **Typed evaluation data:** versioned cases, JSONL import, model outputs, tool calls, retrieved documents and citations.
 - **Durable execution:** 90-second leases use the database clock. A replacement worker resumes from saved case checkpoints. After three interrupted attempts, the run fails and retains its partial evidence.
+- **Execution integrity:** Adapter exceptions mark the run failed and retain the case traces for investigation. An incomplete case blocks the release gate even when an operator lowers the policy floors.
 - **Measured quality:** JSON Schema validity, exact ordered tool correctness, Recall@5, nDCG@10, citation validity and grounding heuristics.
 - **Release decisions:** stored policy snapshots, failure investigation, baseline/candidate deltas and CLI quality gates.
 - **Target adapters:** deterministic fixtures, bounded HTTP targets and real Groq structured-output execution.

@@ -400,13 +400,23 @@ class Engine:
                 for k in results[0]["scores"]
             }
             observed = [x["tokens"] for x in results]
+            status = "failed" if average["exception_rate"] > 0 else "completed"
+            release_gate = gate(average, policy)
+            execution_complete = average["task_completion"] == 1
+            release_gate["checks"]["execution_integrity"] = {
+                "value": average["task_completion"],
+                "floor": 1,
+                "passed": execution_complete,
+            }
+            release_gate["passed"] = release_gate["passed"] and execution_complete
             result = {
                 "id": identity,
+                "status": status,
                 "dataset_id": run["dataset_id"],
                 "dataset_version": dataset["version"],
                 "target": run["target"],
                 "scores": average,
-                "gate": gate(average, policy),
+                "gate": release_gate,
                 "policy_snapshot": policy,
                 "cases": results,
                 "mode": "synthetic fixture"
@@ -422,18 +432,21 @@ class Engine:
             with self.db.begin() as c:
                 changed = c.execute(
                     text(
-                        "UPDATE run_jobs SET state='completed',owner=NULL,lease_until=0,updated_at=:updated "
+                        "UPDATE run_jobs SET state=:status,owner=NULL,lease_until=0,updated_at=:updated "
                         f"WHERE run_id=:id AND owner=:owner AND state='running' AND lease_until>{self.lease_clock}"
                     ),
-                    {"updated": now(), "id": identity, "owner": owner},
+                    {
+                        "status": status,
+                        "updated": now(),
+                        "id": identity,
+                        "owner": owner,
+                    },
                 )
                 if changed.rowcount != 1:
                     raise RuntimeError("Worker lease lost")
                 c.execute(
-                    text(
-                        "UPDATE runs SET status='completed',result=:result WHERE id=:id"
-                    ),
-                    {"id": identity, "result": json.dumps(result)},
+                    text("UPDATE runs SET status=:status,result=:result WHERE id=:id"),
+                    {"id": identity, "status": status, "result": json.dumps(result)},
                 )
             return result
         except BaseException:

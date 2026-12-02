@@ -117,3 +117,37 @@ def test_claim_support_rejects_negation_and_numbers():
         == 0
     )
     assert grounding(trace("The service stores 100 records"))["supported_fraction"] == 0
+
+
+def test_adapter_error_fails_run_under_relaxed_policy(engine, monkeypatch):
+    raw = json.loads(Path("data/suite.json").read_text())
+    dataset = engine.register("adapter-errors", raw)
+    baseline = engine.execute(dataset["id"], "fixture-baseline")
+    monkeypatch.setattr(engine, "policy", lambda: {"task_completion": 0})
+
+    def fail_second_case(case, target):
+        if case.id == raw[1]["id"]:
+            raise RuntimeError("sensitive upstream response")
+        return case.fixture, None
+
+    monkeypatch.setattr("app.adapters.invoke", fail_second_case)
+    result = engine.execute(dataset["id"], "fixture-baseline")
+    stored = engine.run(result["id"])
+    assert stored["status"] == "failed"
+    assert stored["completed_cases"] == len(raw)
+    assert stored["gate"]["checks"]["task_completion"]["passed"]
+    assert not stored["gate"]["checks"]["execution_integrity"]["passed"]
+    assert not stored["gate"]["passed"]
+    assert stored["cases"][1]["trace"]["exception"] == "RuntimeError"
+    assert "sensitive upstream response" not in json.dumps(stored)
+    with pytest.raises(ValueError, match="Both runs must be completed"):
+        engine.compare(baseline["id"], result["id"])
+
+
+def test_incomplete_fixture_cannot_pass_relaxed_policy(engine, monkeypatch):
+    raw = json.loads(Path("data/suite.json").read_text())
+    dataset = engine.register("incomplete", raw)
+    monkeypatch.setattr(engine, "policy", lambda: {"task_completion": 0})
+    result = engine.execute(dataset["id"], "fixture-regressed")
+    assert result["status"] == "completed"
+    assert not result["gate"]["passed"]
